@@ -64,6 +64,13 @@ class SrtTests(unittest.TestCase):
         self.assertIn("00:00:00,000 --> 00:00:01,000", result)
         self.assertIn("00:00:01,000 --> 00:00:01,001", result)
 
+    def test_pinyin_added_only_to_chinese_cues(self):
+        result = create_lyric.render_srt([
+            segment(0, 2, "我在外滩，等你"), segment(2, 4, "Hello world")], pinyin=True)
+        self.assertIn("我在外滩，等你\nwǒ zài wài tān děng nǐ\n", result)
+        self.assertIn("\nHello world\n\n", result)
+        self.assertNotIn("Hello world\nHello", result)
+
     def test_invalid_time(self):
         with self.assertRaises(ValueError):
             create_lyric.render_srt([segment(float("nan"), 1, "text")])

@@ -121,6 +121,8 @@ CJK = '\u3400-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f'
 
 def sung_units(text):
     """Count CJK characters and other words, roughly one sung syllable each."""
+    if pair := pinyin_pair(text):
+        text = pair[0]  # The pinyin line is sung along with its characters, not after them.
     return len(re.findall(r'[' + CJK + r']|[^\W_' + CJK + r']+', text.replace(r'\N', ' ')))
 
 
@@ -144,8 +146,8 @@ def trim_early_starts(cues, slack=1.25, lead_ms=500):
     return trimmed
 
 
-def karaoke_text(text, duration_cs, style='sweep'):
-    """Estimate timing by text length; SRT supplies no per-word alignment."""
+def karaoke_units(text):
+    """Split text into [piece, weight] karaoke units, one per sung character or word."""
     cjk = CJK
     pieces = re.findall(r'\\N|[' + cjk + r']|\s+|[^\s\\' + cjk + r']+', text)
     units = []
@@ -158,8 +160,28 @@ def karaoke_text(text, duration_cs, style='sweep'):
             units[-1][0] += piece
         else:
             prefix += piece
+    return units
+
+
+def pinyin_pair(text):
+    """Return (chinese, pinyin) when a cue is a Chinese line plus its one-syllable-per-unit pinyin line."""
+    lines = text.split(r'\N')
+    if (len(lines) == 2 and re.search('[' + CJK + ']', lines[0]) and not re.search('[' + CJK + ']', lines[1])
+            and len(karaoke_units(lines[0])) == len(karaoke_units(lines[1]))):
+        return lines[0], lines[1]
+    return None
+
+
+def karaoke_text(text, duration_cs, style='sweep', weights=None):
+    """Estimate timing by text length; SRT supplies no per-word alignment.
+
+    Pass weights (one per unit) to time this text like another line.
+    """
+    units = karaoke_units(text)
     if not units:
         return text
+    if weights:
+        units = [[piece, weight] for (piece, _), weight in zip(units, weights)]
     total_weight = sum(weight for _, weight in units)
     elapsed_weight = previous = 0
     output = []
@@ -311,30 +333,78 @@ def make_ass(srt, width, height, font, font_size, theme, karaoke=False, karaoke_
         y = round(height - margin - active_rows * row_height - preview_gap)
         return width // 2, y, 2  # \an2: grows upward from a bottom anchor
 
+    def pair_layout(pair, size):
+        """Wrap the characters, with each row's pinyin slice and a pinyin size that fits."""
+        han_rows = wrap_rows(pair[0], width * .84, size)
+        pieces = [piece for piece, _ in karaoke_units(pair[1])]
+        pinyin, taken = [], 0
+        for row, _ in han_rows:
+            count = len(karaoke_units(row))
+            pinyin.append(''.join(pieces[taken:taken + count]).strip())
+            taken += count
+        fit = int(width * .84 / max(text_width(row, 1, 0) for row in pinyin))
+        return han_rows, pinyin, min(round(size * .5), fit)
+
+    def pair_text(han_parts, pinyin_parts, han_rows, pinyin_size, size, hidden=None):
+        """Interleave each character row with its pinyin directly beneath it."""
+        def alpha(is_hidden):
+            return '' if hidden is None else r'\alpha&HFF&' if is_hidden else r'\alpha&H00&'
+        return r'{\blur2}' + ''.join(
+            (rf'\N{{\fs{round(size * .35)}}}\h\N' if index else '')
+            + rf'{{\fs{size}\fsp{spacing}{alpha(hidden == "han")}}}' + han
+            + rf'\N{{\fs{pinyin_size}\fsp1{alpha(hidden == "pinyin")}}}' + pinyin
+            for index, (han, pinyin, (_, spacing)) in enumerate(zip(han_parts, pinyin_parts, han_rows)))
+
     events = []
     for i, (start, end, text) in enumerate(filtered):
-        rows = wrap_rows(text, width * .84, font_size)
-        body = r'\N'.join(row for row, _ in rows)
-        if karaoke:
-            body = karaoke_text(body, max(1, end // 10 - start // 10), karaoke_style)
-            formatted = r'{\blur2}' + ''.join(
-                (rf'\N{{\fs{round(font_size * .35)}}}\h\N' if index else '') + rf'{{\fs{font_size}\fsp{spacing}}}' + part
-                for index, (part, (_, spacing)) in enumerate(zip(body.split(r'\N'), rows)))
+        duration_cs = max(1, end // 10 - start // 10)
+        pair = pinyin_pair(text)
+        if pair:
+            han_rows, pinyin_rows, pinyin_size = pair_layout(pair, font_size)
+            active_rows = len(han_rows) * (1 + pinyin_size / font_size)
+            han_plain = [row for row, _ in han_rows]
+            if karaoke:
+                # One \k sweep runs through a whole event, so sweep the characters and the
+                # pinyin in two identical events that each hide the other line.
+                han_joined = r'\N'.join(han_plain)
+                weights = [weight for _, weight in karaoke_units(han_joined)]
+                han_swept = karaoke_text(han_joined, duration_cs, karaoke_style).split(r'\N')
+                pinyin_swept = karaoke_text(r'\N'.join(pinyin_rows), duration_cs, karaoke_style, weights).split(r'\N')
+                formatted_layers = [pair_text(han_swept, pinyin_rows, han_rows, pinyin_size, font_size, 'pinyin'),
+                                    pair_text(han_plain, pinyin_swept, han_rows, pinyin_size, font_size, 'han')]
+            else:
+                formatted_layers = [pair_text(han_plain, pinyin_rows, han_rows, pinyin_size, font_size)]
         else:
-            formatted = styled_text(rows, font_size)
+            rows = wrap_rows(text, width * .84, font_size)
+            active_rows = len(rows)
+            if karaoke:
+                swept = karaoke_text(r'\N'.join(row for row, _ in rows), duration_cs, karaoke_style)
+                formatted_layers = [r'{\blur2}' + ''.join(
+                    (rf'\N{{\fs{round(font_size * .35)}}}\h\N' if index else '') + rf'{{\fs{font_size}\fsp{spacing}}}' + part
+                    for index, (part, (_, spacing)) in enumerate(zip(swept.split(r'\N'), rows)))]
+            else:
+                formatted_layers = [styled_text(rows, font_size)]
         display_end = max(start // 10 * 10 + 10, end)
-        events.append(f"Dialogue: 0,{format_ass_time(start)},{format_ass_time(display_end)},Lyrics,,0,0,0,,{formatted}\n")
+        # Events sharing a layer are pushed apart to avoid collisions, so each stacked copy gets its own.
+        for layer, formatted in enumerate(formatted_layers):
+            events.append(f"Dialogue: {layer},{format_ass_time(start)},{format_ass_time(display_end)},Lyrics,,0,0,0,,{formatted}\n")
 
         # Show the next line, dimmed, for the whole time this one is active,
         # like a KTV display, instead of relying on a gap that may not exist.
         if karaoke and karaoke_preview and i + 1 < len(filtered):
             next_start, next_end, next_text = filtered[i + 1]
             if next_start > start:
-                preview_rows = wrap_rows(next_text, width * .84, preview_font_size)
-                x, y, an = preview_position(len(rows))
-                preview = (rf'{{\an{an}\pos({x},{y})\blur2\c&H00A0A0A0&\alpha&H60&}}' + ''.join(
-                    (rf'\N{{\fs{round(preview_font_size * .35)}}}\h\N' if index else '') + rf'{{\fs{preview_font_size}\fsp{spacing}}}' + row
-                    for index, (row, spacing) in enumerate(preview_rows)))
+                x, y, an = preview_position(active_rows)
+                dim = rf'{{\an{an}\pos({x},{y})\c&H00A0A0A0&\alpha&H60&}}'
+                if next_pair := pinyin_pair(next_text):
+                    next_rows, next_pinyin, next_pinyin_size = pair_layout(next_pair, preview_font_size)
+                    preview = dim + pair_text([row for row, _ in next_rows], next_pinyin, next_rows,
+                                              next_pinyin_size, preview_font_size)
+                else:
+                    preview_rows = wrap_rows(next_text, width * .84, preview_font_size)
+                    preview = dim + r'{\blur2}' + ''.join(
+                        (rf'\N{{\fs{round(preview_font_size * .35)}}}\h\N' if index else '') + rf'{{\fs{preview_font_size}\fsp{spacing}}}' + row
+                        for index, (row, spacing) in enumerate(preview_rows))
                 events.append(f"Dialogue: 0,{format_ass_time(start)},{format_ass_time(next_start)},Lyrics,,0,0,0,,{preview}\n")
     return header + ''.join(events)
 

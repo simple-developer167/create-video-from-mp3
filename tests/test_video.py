@@ -45,6 +45,24 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(result.count(r'\h\N'), 1)
         self.assertEqual(sum(map(int, re.findall(r'\{\\kf(\d+)\}', result))), 300)
 
+    def test_pinyin_sweeps_in_sync_with_characters(self):
+        srt = '1\n00:00:00,000 --> 00:00:04,000\n我在外滩等你\nwǒ zài wài tān děng nǐ\n\n'
+        ass = create_video.make_ass(srt, 1920, 1080, 'Arial', 68, 'gold', karaoke=True)
+        chinese, pinyin = [line for line in ass.splitlines() if line.startswith('Dialogue')]
+        self.assertEqual(re.findall(r'\\kf(\d+)', chinese), re.findall(r'\\kf(\d+)', pinyin))
+        self.assertEqual(len(re.findall(r'\\kf', chinese)), 6)
+        self.assertIn(r'\alpha&HFF&}wǒ zài', chinese)
+        self.assertIn(r'\alpha&HFF&}我在外滩等你', pinyin)
+        self.assertNotIn(r'\h', chinese)  # pinyin sits directly under its characters
+
+    def test_wrapped_pinyin_stays_under_its_own_character_row(self):
+        srt = ('1\n00:00:00,000 --> 00:00:04,000\n我在外滩等你，在黄浦江边看灯火\n'
+               'wǒ zài wài tān děng nǐ zài huáng pǔ jiāng biān kàn dēng huǒ\n\n')
+        ass = create_video.make_ass(srt, 1080, 1920, 'Arial', 68, 'gold', karaoke=True)
+        chinese = next(line for line in ass.splitlines() if line.startswith('Dialogue'))
+        self.assertEqual(chinese.count(r'\h\N'), 1)  # one gap, between the two character rows
+        self.assertLess(chinese.index('wǒ zài'), chinese.index('在黄') if '在黄' in chinese else chinese.index('{\\kf29}在'))
+
     def test_cue_stretched_over_intro_starts_near_vocals(self):
         source = ('1\n00:00:00,000 --> 00:00:20,000\n北京一场晨光\n\n'
                   '2\n00:00:20,000 --> 00:00:23,000\n照亮万里城墙\n\n'

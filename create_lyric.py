@@ -34,6 +34,21 @@ def lyrics_only(text):
     return text
 
 
+HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def add_pinyin(text):
+    """Return text with a tone-marked pinyin line appended when it contains Chinese."""
+    if not HAN.search(text):
+        return text
+    try:
+        from pypinyin import Style, lazy_pinyin
+    except ImportError:
+        raise RuntimeError("Chinese lyrics need pypinyin (or pass --no-pinyin): python -m pip install -r requirements.txt")
+    words = [word for word in lazy_pinyin(text, style=Style.TONE) if any(c.isalnum() for c in word)]
+    return f"{text}\n{' '.join(words)}"
+
+
 def timestamp(milliseconds):
     hours, remainder = divmod(milliseconds, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
@@ -41,7 +56,7 @@ def timestamp(milliseconds):
     return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
 
 
-def render_srt(segments, keep_music_labels=False, lyrics_start=0):
+def render_srt(segments, keep_music_labels=False, lyrics_start=0, pinyin=False):
     """Preserve model segments; normalize timestamps and remove empty cues."""
     cues = []
     previous_end = round(lyrics_start * 1000)
@@ -55,6 +70,8 @@ def render_srt(segments, keep_music_labels=False, lyrics_start=0):
             raise ValueError("Transcription returned invalid timestamps")
         if segment.end <= lyrics_start:
             continue
+        if pinyin:
+            text = add_pinyin(text)
         start = max(previous_end, round(segment.start * 1000), 0)
         end = max(start + 1, round(segment.end * 1000))
         cues.append(f"{len(cues) + 1}\n{timestamp(start)} --> {timestamp(end)}\n{text}\n\n")
@@ -98,6 +115,8 @@ def parser():
     result.add_argument("--vad", action="store_true", help="Enable speech filtering (can miss singing)")
     result.add_argument("--keep-music-labels", action="store_true",
                         help="Keep music descriptions normally removed from lyrics")
+    result.add_argument("--no-pinyin", dest="pinyin", action="store_false",
+                        help="Don't add a pinyin line under cues containing Chinese characters")
     result.add_argument("--overwrite", action="store_true",
                         help="Replace an existing SRT after successful transcription")
     return result
@@ -149,7 +168,8 @@ def main(argv=None):
             for segment in segments:
                 print(f"Processed through {segment.end:.1f}s", file=sys.stderr)
                 yield segment
-        content = render_srt(progress(), keep_music_labels=args.keep_music_labels, lyrics_start=args.lyrics_start)
+        content = render_srt(progress(), keep_music_labels=args.keep_music_labels, lyrics_start=args.lyrics_start,
+                              pinyin=args.pinyin)
         if not content:
             print("No lyrics detected; no output written.", file=sys.stderr)
             return 1
